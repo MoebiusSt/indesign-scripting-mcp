@@ -428,7 +428,7 @@
         "operation planning"
       ],
       "problem": "Combining read/verify logic and destructive mutations in a single JSX block makes it hard to detect partial failures and recover — if the destructive part fails mid-way the document can be in an inconsistent state",
-      "solution": "Split complex text or layout operations into separate JSX calls: (1) read-only verification pass that returns a log of what will be done, (2) the actual mutation pass. Review the plan output between steps when stakes are high. Use undo_mode='entire' on the mutation pass so a single undo reverts everything cleanly. For very complex operations, further split into logical sub-steps each with their own undo label.",
+      "solution": "Split complex text or layout operations into separate JSX calls: (1) read-only verification pass that returns a log of what will be done, (2) the actual mutation pass. Review the plan output between steps when stakes are high. Use undo_mode='entire' so the mutation is one undo step. A throw does not roll that step back; undo the host document explicitly (see run-jsx-error-commits-undo-step). For very complex operations, further split into logical sub-steps each with their own undo label.",
       "added": "2026-02-22",
       "source": "auto-submission"
     },
@@ -841,7 +841,7 @@
         "hyperlink.destination"
       ],
       "problem": "While the user keeps working in InDesign, app.activeDocument can change to another open document between run_jsx calls. Reading toxic null hyperlink.destination can also open a foreign document mid-script and switch activeDocument. The undo tool calls undo() on app.activeDocument only, so it can report steps_undone 0 or undo the wrong file.",
-      "solution": "In every run_jsx, address the target with app.documents.itemByName(\"file.indd\") or by full path. Roll back with that document's undo(), or with an explicit inverse edit, while another document may be active. Leave close_unexpected_documents at its default (true). It only closes foreign documents that are saved and unmodified; modified or untitled ones stay open and the result carries a `warning`. When a result has a `warning`, stop and verify the host before the next edit. See also toxic-null-hyperlink-opens-origin-document.",
+      "solution": "In every run_jsx, address the target with app.documents.itemByName(\"file.indd\") or by full path. Roll back with that document's undo(), or with an explicit inverse edit, while another document may be active. Leave close_unexpected_documents at its default (true). It only closes foreign documents that are saved and unmodified; modified or untitled ones stay open and the result carries a `warning`. When a result has a `warning`, stop and verify the host before the next edit. Startup or idle scripts must snapshot the front document when the task starts and restore only that one; never assign app.activeDocument to the document just scanned. See also toxic-null-hyperlink-opens-origin-document.",
       "added": "2026-10-15",
       "source": "auto-submission"
     },
@@ -969,6 +969,103 @@
       "example_good": "$.evalFile(File(Folder.userData + \"/Adobe/InDesign/Version 21.0/de_DE/Scripts/Scripts Panel/_lib/toxicHyperlinks.jsxinc\"));\nvar doc = app.documents.itemByName(\"ZF_2026-06.indd\");\n__result = $.global.THL.findOrphanSources(doc);",
       "added": "2026-10-16",
       "source": "auto-submission"
+    },
+    {
+      "id": "duplicate-textframe-contents-inserts",
+      "category": "dom",
+      "severity": "warning",
+      "triggers": [
+        "duplicate",
+        "TextFrame.contents",
+        "empty frame",
+        "parentStory.contents",
+        "threading",
+        "columns to frames"
+      ],
+      "problem": "TextFrame.contents reads and writes only the composed text in that frame, not the whole story. When the frame overflows, assignment replaces the visible prefix and the overset remains (800 characters with 358 visible became 442). When the frame is too small to compose a character (frame.characters.length 0, story 400), contents = \"\" does nothing and contents = \"HELLO\" inserts at the start. recompose() does not widen the range. A duplicate copies this state; it is not limited to the 2nd duplicate. On InDesign 21.6, three duplicates whose text fit were cleared completely, including with enableRedraw false.",
+      "solution": "Replace or clear the story: frame.parentStory.contents = newText, or frame.parentStory.texts[0].remove() to empty it. Check parentStory.characters.length, not frame.characters.length or frame.contents.length, before threading.",
+      "example_bad": "dup.contents = \"\"; // overset story stays; a 0-character frame inserts instead",
+      "example_good": "dup.parentStory.contents = \"\";\n// or: dup.parentStory.texts[0].remove();",
+      "added": "2026-12-05",
+      "source": "review"
+    },
+    {
+      "id": "flexobject-child-resize-hangs",
+      "category": "dom",
+      "severity": "blocker",
+      "triggers": [
+        "FlexObject",
+        "flex container",
+        "addFlexObject",
+        "FRAME_TO_CONTENT",
+        "autoSizingType",
+        "HEIGHT_AND_WIDTH",
+        "fit flex child",
+        "InDesign hang",
+        "endless loop",
+        "flexObjects"
+      ],
+      "problem": "InDesign 2026 (21.6.0.57) hangs indefinitely with 15-50 MB/s RAM growth and Responding=False (no error; requires killing the process) when a TextFrame inside a FlexObject resizes to fit its content and at least one visually following sibling exists in the container (any child other than flex.pageItems[0], which is visually last). Reproduces in a blank document with a default FlexObject in two ways: (1) calling textFrame.fit(FitOptions.FRAME_TO_CONTENT) on a direct TextFrame child or a TextFrame inside a Group child (an overset direct TextFrame can instead throw a pasteboard-displacement error); (2) changing contents on a TextFrame with autoSizingType = HEIGHT_AND_WIDTH inside a Group child. On a direct TextFrame child, addFlexObject silently resets autoSizingType to OFF and later writes to autoSizingType are ignored, but inside a Group autoSizingType stays HEIGHT_AND_WIDTH and triggers the hang on edit. The same Group duplicated onto the Spread outside the FlexObject completes fit(FRAME_TO_CONTENT) immediately.",
+      "solution": "Do not auto-size or call fit(FitOptions.FRAME_TO_CONTENT) on TextFrames (or Groups containing TextFrames) while they are inside a FlexObject. Build or edit the item outside the container (place, fit, set contents, let auto-sizing finish), then set textFramePreferences.autoSizingType = AutoSizingTypeEnum.OFF (including on TextFrames inside Groups) so the size is fixed and later edits cannot trigger the hang. Add finished items via container.addFlexObject(item) in reverse visual order (see flexobject-add-inserts-at-visual-start) and remove old children last. Avoid object styles with autoSizingType != OFF on FlexObject children or their Groups, or override autoSizingType to OFF before adding.",
+      "example_bad": "// Hangs InDesign 2026 when flex has >= 2 children (idx > 0):\nflex.pageItems[1].getElements()[0].fit(FitOptions.FRAME_TO_CONTENT);\n// Also hangs when a Group child at idx > 0 contains an auto-sizing TextFrame:\ngroupChild.textFrames[0].contents = \"999\";",
+      "example_good": "var tf = page.textFrames.add({geometricBounds: outsideBounds});\ntf.applyObjectStyle(style, true, true);\ntf.contents = \"10\";\ntf.fit(FitOptions.FRAME_TO_CONTENT);\ntf.textFramePreferences.autoSizingType = AutoSizingTypeEnum.OFF;\nflex.addFlexObject(tf);",
+      "added": "2026-12-05",
+      "source": "review"
+    },
+    {
+      "id": "flexobject-add-inserts-at-visual-start",
+      "category": "dom",
+      "severity": "warning",
+      "triggers": [
+        "FlexObject",
+        "flexObjects.add",
+        "addFlexObject",
+        "flex order reversed",
+        "itemByName",
+        "allPageItems"
+      ],
+      "problem": "addFlexObject inserts at the visual start. In a row the newest child is leftmost and earlier children shift right, while flex.pageItems stays in add order. A read of only the child just added always shows that front slot. doc.pageItems.itemByName misses Rectangle and TextFrame children (isValid false). page.pageItems does not list the container. flex.pageItems[i].constructor.name is PageItem, not Rectangle or TextFrame. addFlexObject also silently resets autoSizingType to OFF on direct TextFrame children.",
+      "solution": "Add children in reverse visual order, then re-read every child's geometricBounds. The parent of a FlexObject is the Spread; find containers via document.flexObjects. Find children with document.allPageItems, not page.pageItems or pageItems.itemByName. A nested FlexObject with a name was found by itemByName. On InDesign 21.6.0.57 a FLEX_AUTO row had final child positions before the script returned; toggling flexGapRow was not required. For TextFrame sizing hangs inside FlexObjects see flexobject-child-resize-hangs.",
+      "example_good": "var flex = doc.flexObjects.add(undefined, page);\nflex.flexDirection = FlexDirection.FLEX_ROW;\nflex.addFlexObject(third);\nflex.addFlexObject(second);\nflex.addFlexObject(first);",
+      "added": "2026-12-05",
+      "source": "review"
+    },
+    {
+      "id": "font-itembyname-false-installed",
+      "category": "dom",
+      "severity": "warning",
+      "triggers": [
+        "fonts.itemByName",
+        "missing font",
+        "fontStyle",
+        "variable font",
+        "FontStatus",
+        "isValid"
+      ],
+      "problem": "app.fonts.itemByName(\"Family\\tStyle\") is not a membership test. For a missing style of an installed family (Neue Haas Grotesk Text Pro has Regular, not 55 Roman; 55 Roman belongs to Neue Haas Grotesk Display Pro), isValid is true, status is INSTALLED, and .name echoes the request, while fontStyleName falls back to Regular. The key is absent from everyItem().name. A missing family stays isValid true but status is NOT_AVAILABLE. Assigning that Font to paragraphStyle.appliedFont throws. Setting appliedFont to the family and fontStyle to \"55 Roman\" does not throw and stores 55 Roman, while appliedFont.fontStyleName stays Regular. The basic preflight profile did not report a missing font for that style.",
+      "solution": "Read app.fonts.everyItem().name once and require the exact \"Family\\tStyle\" string. Do not trust isValid, status, .name, or fontStyleName on an itemByName result. Apply only a key that was in the list.",
+      "example_bad": "style.appliedFont = \"Neue Haas Grotesk Text Pro\";\nstyle.fontStyle = \"55 Roman\"; // stored, but the face resolves to Regular",
+      "example_good": "var names = app.fonts.everyItem().name;\nvar key = \"Neue Haas Grotesk Text Pro\\tRegular\";\nvar ok = false;\nfor (var i = 0; i < names.length; i++) {\n    if (names[i] === key) { ok = true; break; }\n}",
+      "added": "2026-12-05",
+      "source": "review"
+    },
+    {
+      "id": "run-jsx-error-commits-undo-step",
+      "category": "execution",
+      "severity": "warning",
+      "triggers": [
+        "run_jsx error",
+        "undo_mode entire",
+        "partial changes",
+        "no rollback",
+        "leftover objects",
+        "success false"
+      ],
+      "problem": "undo_mode \"entire\" does not roll back when user code throws. The run_jsx wrapper catches the exception and DoScript still returns normally, so InDesign commits the UndoModes.ENTIRE_SCRIPT step. Tested on 21.6: a rectangle created before throw was still on the page and was the top undo step (\"Agent: probe rollback\").",
+      "solution": "Treat success:false on a mutating call as a committed undo step, not a clean document. Undo that step on the host document (documents.itemByName or full path, not activeDocument), or inspect and delete the leftovers. doc.undo() removed the test rectangle. Resolve styles, links, and pages before the first mutation so a bad lookup fails first.",
+      "example_bad": "var rect = page.rectangles.add();\nrect.place(File(path));\nrect.appliedObjectStyle = missingStyle;",
+      "added": "2026-12-05",
+      "source": "review"
     }
   ]
 }
